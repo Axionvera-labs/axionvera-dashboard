@@ -21,7 +21,7 @@ For contributors, the frontend follows a simple pattern:
 ## Quick Start
 
 ```bash
-git clone https://github.com/Axionvera/axionvera-dashboard.git
+git clone https://github.com/Axionvera-labs/axionvera-dashboard.git
 cd axionvera-dashboard
 npm install
 cp .env.example .env.local

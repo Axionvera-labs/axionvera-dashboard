@@ -22,7 +22,7 @@ mkdir -p /opt/axionvera-dashboard
 cd /opt/axionvera-dashboard
 
 # Clone the repository (this would be done manually or via CI/CD)
-# git clone https://github.com/akordavid373/axionvera-dashboard.git .
+# git clone https://github.com/Axionvera-labs/axionvera-dashboard.git .
 
 # Create a basic nginx configuration for reverse proxy
 cat > /etc/nginx/sites-available/axionvera-dashboard << 'EOF'

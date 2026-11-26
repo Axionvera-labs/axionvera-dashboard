@@ -6,7 +6,7 @@
   "author": "Axionvera <contact@axionvera.network>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Axionvera/axionvera-dashboard.git"
+    "url": "git+https://github.com/Axionvera-labs/axionvera-dashboard.git"
   },
   "license": "MIT",
   "scripts": {
