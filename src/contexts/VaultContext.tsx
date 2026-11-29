@@ -13,6 +13,7 @@ import {
   parsePositiveAmount,
   type AxionveraVaultSdk,
   type VaultTx,
+  type VaultTxType,
   type AnalyticsData,
 } from "@/utils/contractHelpers";
 import { NETWORK, AXIONVERA_VAULT_CONTRACT_ID } from "@/utils/networkConfig";
@@ -91,8 +92,16 @@ function upsert(txs: VaultTx[], tx: VaultTx) {
   return [tx, ...txs.filter((t) => t.id !== tx.id)].slice(0, 25);
 }
 
-function createPending(type: VaultActionType, amount: string): VaultTx {
+function createPending(type: VaultTxType, amount: string): VaultTx {
   return { id: `pending-${type}-${Date.now()}`, type, amount, status: "pending", createdAt: new Date().toISOString() };
+}
+
+async function safeParseJson<T>(response: Response): Promise<T | null> {
+  try {
+    return (await response.json()) as T;
+  } catch {
+    return null;
+  }
 }
 
 function isBrowserOffline() {
@@ -118,6 +127,8 @@ export function VaultProvider({
   const walletRef = useRef(walletAddress);
   const walletTypeRef = useRef(walletType);
   const isOnlineRef = useRef(true);
+  const refreshRequestIdRef = useRef(0);
+  const analyticsRequestIdRef = useRef(0);
   walletRef.current = walletAddress;
   walletTypeRef.current = walletType;
 
@@ -151,18 +162,27 @@ export function VaultProvider({
       body: JSON.stringify(prepareBody),
     });
 
-    const prepared = await prepareResponse.json();
+    const prepared = await safeParseJson<{
+      ok?: boolean;
+      unsignedXdr?: string;
+      networkPassphrase?: string;
+      accountToSign?: string;
+      error?: string;
+    }>(prepareResponse);
 
-    if (!prepareResponse.ok || !prepared.ok || !prepared.unsignedXdr) {
-      throw new Error(prepared.error ?? "Failed to prepare vault transaction.");
+    if (!prepareResponse.ok || !prepared?.ok || !prepared.unsignedXdr) {
+      throw new Error(
+        prepared?.error ??
+          `Failed to prepare vault transaction (HTTP ${prepareResponse.status}).`,
+      );
     }
 
     const signedXdr = await signWalletTransaction(
       walletType,
       prepared.unsignedXdr,
       {
-        networkPassphrase: prepared.networkPassphrase,
-        accountToSign: prepared.accountToSign,
+        networkPassphrase: prepared.networkPassphrase ?? "",
+        accountToSign: prepared.accountToSign ?? walletAddress,
       },
     );
 
@@ -178,17 +198,22 @@ export function VaultProvider({
       }),
     });
 
-    const submitted = await submitResponse.json();
+    const submitted = await safeParseJson<{
+      ok?: boolean;
+      status?: string;
+      hash?: string;
+      error?: string;
+    }>(submitResponse);
 
     if (
       !submitResponse.ok ||
-      !submitted.ok ||
+      !submitted?.ok ||
       submitted.status !== "success" ||
       !submitted.hash
     ) {
       throw new Error(
-        submitted.error ??
-          `Vault transaction failed with status: ${submitted.status ?? "unknown"}`,
+        submitted?.error ??
+          `Vault transaction failed with status: ${submitted?.status ?? `HTTP ${submitResponse.status}`}`,
       );
     }
 
@@ -196,14 +221,17 @@ export function VaultProvider({
   }, []);
 
   const refresh = useCallback(async (forceFresh = false) => {
-    if (!walletRef.current) {
+    const requestId = ++refreshRequestIdRef.current;
+    const requestedWallet = walletRef.current;
+
+    if (!requestedWallet) {
       setState((s) => ({ ...s, balance: "0", rewards: "0", transactions: [], error: null }));
       return;
     }
 
     if (!isAppOnline || !isOnlineRef.current || isBrowserOffline()) {
-      const cachedBalances = getCachedBalances(walletRef.current);
-      const cachedTransactions = getCachedTransactions(walletRef.current);
+      const cachedBalances = getCachedBalances(requestedWallet);
+      const cachedTransactions = getCachedTransactions(requestedWallet);
       if (cachedBalances || cachedTransactions) {
         setState((s) => ({
           ...s,
@@ -223,24 +251,30 @@ export function VaultProvider({
 
     setState((s) => ({ ...s, isLoading: true, error: null }));
     try {
-      const walletAddress = walletRef.current;
-
       const response = await fetch(
-        `/api/vault/live-state?user=${encodeURIComponent(walletAddress)}${
+        `/api/vault/live-state?user=${encodeURIComponent(requestedWallet)}${
           forceFresh ? "&fresh=1" : ""
         }`,
       );
 
-      const liveState = (await response.json()) as {
+      const liveState = await safeParseJson<{
         userBalance?: string;
         pendingRewards?: string;
         claimableRewards?: string;
         error?: string;
-      };
+      }>(response);
 
-      if (!response.ok || typeof liveState.userBalance !== "string") {
+      if (
+        requestId !== refreshRequestIdRef.current ||
+        walletRef.current !== requestedWallet
+      ) {
+        return;
+      }
+
+      if (!response.ok || !liveState || typeof liveState.userBalance !== "string") {
         throw new Error(
-          liveState.error ?? "Failed to load live vault balance.",
+          liveState?.error ??
+            `Failed to load live vault balance (HTTP ${response.status}).`,
         );
       }
 
@@ -249,15 +283,22 @@ export function VaultProvider({
         rewards: liveState.claimableRewards ?? "0",
       };
 
-      cacheBalances(walletAddress, balances);
+      cacheBalances(requestedWallet, balances);
 
       const transactions = await sdk.getTransactions({
-        walletAddress,
+        walletAddress: requestedWallet,
         network: NETWORK,
       });
 
+      if (
+        requestId !== refreshRequestIdRef.current ||
+        walletRef.current !== requestedWallet
+      ) {
+        return;
+      }
+
       const cachedTransactions =
-        getCachedTransactions(walletAddress);
+        getCachedTransactions(requestedWallet);
 
       setState((s) => {
         const nextTransactions =
@@ -267,7 +308,7 @@ export function VaultProvider({
               ? s.transactions
               : cachedTransactions ?? [];
 
-        cacheTransactions(walletAddress, nextTransactions);
+        cacheTransactions(requestedWallet, nextTransactions);
 
         return {
           ...s,
@@ -278,8 +319,15 @@ export function VaultProvider({
         };
       });
     } catch (e) {
-      const cachedBalances = getCachedBalances(walletRef.current);
-      const cachedTransactions = getCachedTransactions(walletRef.current);
+      if (
+        requestId !== refreshRequestIdRef.current ||
+        walletRef.current !== requestedWallet
+      ) {
+        return;
+      }
+
+      const cachedBalances = getCachedBalances(requestedWallet);
+      const cachedTransactions = getCachedTransactions(requestedWallet);
       if (cachedBalances || cachedTransactions) {
         setState((s) => ({
           ...s,
@@ -299,20 +347,35 @@ export function VaultProvider({
         setState((s) => ({ ...s, isLoading: false, error: message }));
       }
     }
-  }, [isAppOnline]);
+  }, [isAppOnline, sdk]);
 
   const refreshAnalytics = useCallback(async () => {
-    if (!walletRef.current) {
+    const requestId = ++analyticsRequestIdRef.current;
+    const requestedWallet = walletRef.current;
+
+    if (!requestedWallet) {
       setState((s) => ({ ...s, analytics: null, analyticsError: null }));
       return;
     }
     setState((s) => ({ ...s, analyticsLoading: true, analyticsError: null }));
     try {
-      const analytics = await sdk.getAnalytics({ walletAddress: walletRef.current, network: NETWORK });
-      cacheAnalytics(walletRef.current, analytics);
+      const analytics = await sdk.getAnalytics({ walletAddress: requestedWallet, network: NETWORK });
+      if (
+        requestId !== analyticsRequestIdRef.current ||
+        walletRef.current !== requestedWallet
+      ) {
+        return;
+      }
+      cacheAnalytics(requestedWallet, analytics);
       setState((s) => ({ ...s, analytics, analyticsLoading: false }));
     } catch (e) {
-      const cachedAnalytics = getCachedAnalytics(walletRef.current);
+      if (
+        requestId !== analyticsRequestIdRef.current ||
+        walletRef.current !== requestedWallet
+      ) {
+        return;
+      }
+      const cachedAnalytics = getCachedAnalytics(requestedWallet);
       if (cachedAnalytics) {
         setState((s) => ({ ...s, analytics: cachedAnalytics, analyticsLoading: false, analyticsError: null }));
       } else {
@@ -332,22 +395,34 @@ export function VaultProvider({
       throw new Error("Connect a wallet to synchronize pending actions.");
     }
 
+    const canSignActiveWallet =
+      Boolean(walletTypeRef.current) &&
+      action.payload.walletAddress === walletRef.current;
+
     if (action.type === "deposit") {
-      const tx = await sdk.deposit({ walletAddress: action.payload.walletAddress, network: NETWORK, amount: action.payload.amount });
-      setState((s) => updateAction(s, "deposit", { status: "success", hash: tx.hash ?? null, error: null, lastAmount: action.payload.amount }));
-      notify.success("Deposit Confirmed", `Transaction hash: ${tx.hash ?? "N/A"}`);
+      const hash = canSignActiveWallet
+        ? (await executeVaultWrite("deposit", action.payload.amount)).hash
+        : (await sdk.deposit({ walletAddress: action.payload.walletAddress, network: NETWORK, amount: action.payload.amount })).hash;
+      setState((s) => updateAction(s, "deposit", { status: "success", hash: hash ?? null, error: null, lastAmount: action.payload.amount }));
+      notify.success("Deposit Confirmed", `Transaction hash: ${hash ?? "N/A"}`);
     } else if (action.type === "withdraw") {
-      const tx = await sdk.withdraw({ walletAddress: action.payload.walletAddress, network: NETWORK, amount: action.payload.amount });
-      setState((s) => updateAction(s, "withdraw", { status: "success", hash: tx.hash ?? null, error: null, lastAmount: action.payload.amount }));
-      notify.success("Withdrawal Confirmed", `Transaction hash: ${tx.hash ?? "N/A"}`);
+      const hash = canSignActiveWallet
+        ? (await executeVaultWrite("withdraw", action.payload.amount)).hash
+        : (await sdk.withdraw({ walletAddress: action.payload.walletAddress, network: NETWORK, amount: action.payload.amount })).hash;
+      setState((s) => updateAction(s, "withdraw", { status: "success", hash: hash ?? null, error: null, lastAmount: action.payload.amount }));
+      notify.success("Withdrawal Confirmed", `Transaction hash: ${hash ?? "N/A"}`);
     } else if (action.type === "claim") {
-      await sdk.claimRewards({ walletAddress: action.payload.walletAddress, network: NETWORK });
+      if (canSignActiveWallet) {
+        await executeVaultWrite("claim_rewards");
+      } else {
+        await sdk.claimRewards({ walletAddress: action.payload.walletAddress, network: NETWORK });
+      }
       notify.success("Rewards Claimed", "Successfully synchronized queued reward claim.");
     }
 
-    await refresh();
+    await refresh(true);
     await refreshAnalytics();
-  }, [refresh, refreshAnalytics, sdk]);
+  }, [executeVaultWrite, refresh, refreshAnalytics, sdk]);
 
   const { isOnline, queueAction } = useOfflineSync({
     storageKey: "axionvera:vault:syncQueue",
@@ -512,10 +587,62 @@ export function VaultProvider({
       return;
     }
 
-    setState((s) => ({ ...s, isClaiming: true, error: null }));
+    const activeWallet = walletRef.current;
+    const pending = createPending("claim", state.rewards);
+
+    if (!isOnline) {
+      queueAction({
+        type: "claim",
+        payload: { amount: state.rewards, walletAddress: activeWallet },
+      });
+      setState((s) => ({
+        ...s,
+        isClaiming: false,
+        error: null,
+        transactions: upsert(s.transactions, pending),
+      }));
+      notify.info(
+        "Offline Mode",
+        "Your reward claim is queued and will sync automatically when connectivity resumes.",
+      );
+      return;
+    }
+
+    setState((s) => ({
+      ...s,
+      isClaiming: true,
+      error: null,
+      transactions: upsert(s.transactions, pending),
+    }));
 
     try {
       const { hash } = await executeVaultWrite("claim_rewards");
+
+      const completed: VaultTx = {
+        ...pending,
+        id: hash,
+        status: "success",
+        hash,
+      };
+
+      const cachedBeforeRefresh = getCachedTransactions(activeWallet) ?? [];
+      const persistedTransactions = upsert(
+        cachedBeforeRefresh.filter(
+          (item) => item.id !== pending.id && item.id !== completed.id,
+        ),
+        completed,
+      );
+      cacheTransactions(activeWallet, persistedTransactions);
+
+      setState((s) => ({
+        ...s,
+        transactions: upsert(
+          s.transactions.filter(
+            (item) => item.id !== pending.id && item.id !== completed.id,
+          ),
+          completed,
+        ),
+      }));
 
       await refresh(true);
 
@@ -526,11 +653,15 @@ export function VaultProvider({
     } catch (e) {
       const message = getError(e, "Claim failed.");
       notify.error("Claim Failed", message);
-      setState((s) => ({ ...s, error: message }));
+      setState((s) => ({
+        ...s,
+        error: message,
+        transactions: upsert(s.transactions, { ...pending, status: "failed" }),
+      }));
     } finally {
       setState((s) => ({ ...s, isClaiming: false }));
     }
-  }, [executeVaultWrite, refresh]);
+  }, [executeVaultWrite, isOnline, queueAction, refresh, state.rewards]);
 
   const value = useMemo<VaultContextType>(() => ({
     ...state,

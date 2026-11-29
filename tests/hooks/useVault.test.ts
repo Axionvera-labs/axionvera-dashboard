@@ -238,4 +238,134 @@ describe("useVault", () => {
 
     expect(result.current.isClaiming).toBe(false);
   });
+
+  test("claimRewards prepares, signs, submits, and records a claim transaction in history", async () => {
+    mockSuccessfulWrite("claim-history-hash");
+
+    const { result } = renderHook(() => useVault(), { wrapper });
+
+    await waitFor(() => expect(result.current.balance).toBe("5"));
+
+    await act(async () => {
+      await result.current.claimRewards();
+    });
+
+    expect(result.current.transactions[0]).toMatchObject({
+      id: "claim-history-hash",
+      type: "claim",
+      status: "success",
+      hash: "claim-history-hash",
+    });
+  });
+
+  test("deposit surfaces a clean error when prepare-write returns non-JSON (e.g. 502 HTML)", async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : String(input);
+
+      if (url.startsWith("/api/vault/live-state?user=")) {
+        return liveStateResponse();
+      }
+
+      if (url === "/api/vault/prepare-write") {
+        return {
+          ok: false,
+          status: 502,
+          json: async () => {
+            throw new SyntaxError("Unexpected token < in JSON");
+          },
+        } as unknown as Response;
+      }
+
+      throw new Error(`Unexpected fetch request: ${url}`);
+    }) as jest.Mock;
+
+    const { result } = renderHook(() => useVault(), { wrapper });
+
+    await waitFor(() => expect(result.current.balance).toBe("5"));
+
+    await act(async () => {
+      await result.current.deposit("10");
+    });
+
+    expect(result.current.depositStatus).toBe("error");
+    expect(result.current.depositError).toMatch(/HTTP 502/i);
+  });
+
+  test("refresh ignores stale responses when walletAddress changes mid-flight", async () => {
+    let resolveWalletA: ((value: Response) => void) | undefined;
+    const walletA = "GWALLETAADDRESS";
+    const walletB = "GWALLETBADDRESS";
+
+    global.fetch = jest.fn((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : String(input);
+
+      if (url.includes(walletA)) {
+        return new Promise<Response>((resolve) => {
+          resolveWalletA = resolve;
+        });
+      }
+
+      if (url.includes(walletB)) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            contractId: "CTESTVAULT",
+            network: "testnet",
+            totalDeposits: "99",
+            userBalance: "99",
+            pendingRewards: "0",
+            claimableRewards: "4",
+            cached: false,
+            fetchedAt: new Date().toISOString(),
+          }),
+        } as Response);
+      }
+
+      throw new Error(`Unexpected fetch request: ${url}`);
+    }) as jest.Mock;
+
+    const switched = renderHook(
+      () => useVault(),
+      {
+        wrapper: ({ children }: { children: React.ReactNode }) => {
+          const [addr, setAddr] = React.useState(walletA);
+          React.useEffect(() => {
+            setAddr(walletB);
+          }, []);
+          return React.createElement(
+            OfflineProvider,
+            null,
+            React.createElement(VaultProvider, {
+              walletAddress: addr,
+              walletType: "freighter",
+              sdk: testSdk,
+              children,
+            }),
+          );
+        },
+      },
+    );
+
+    await waitFor(() => expect(switched.result.current.balance).toBe("99"));
+
+    await act(async () => {
+      resolveWalletA?.({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          contractId: "CTESTVAULT",
+          network: "testnet",
+          totalDeposits: "1",
+          userBalance: "1",
+          pendingRewards: "0",
+          claimableRewards: "0",
+          cached: false,
+          fetchedAt: new Date().toISOString(),
+        }),
+      } as Response);
+    });
+
+    expect(switched.result.current.balance).toBe("99");
+  });
 });
