@@ -40,3 +40,6 @@ next-env.d.ts
 /test-results/
 public/env-config.js
 /axionvera-core-*.tgz
+test_output.txt
+typecheck_output.txt
+*.bak-*
