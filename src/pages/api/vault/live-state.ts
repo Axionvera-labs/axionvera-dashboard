@@ -1,4 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from "next";
+import { BoundedTtlCache, isValidStellarPublicKey } from "@/utils/vaultApiHelpers";
 
 type AxionveraCoreModule = typeof import("@axionvera/core");
 
@@ -17,13 +18,9 @@ type LiveStateResponse =
       error: string;
     };
 
-type CacheEntry = {
-  key: string;
-  value: Extract<LiveStateResponse, { contractId: string }>;
-  expiresAt: number;
-};
+type LiveStateValue = Extract<LiveStateResponse, { contractId: string }>;
 
-let cache: CacheEntry | undefined;
+export const liveStateCache = new BoundedTtlCache<LiveStateValue>(15_000, 100);
 
 function loadStellarVaultReader(): AxionveraCoreModule["StellarVaultReader"] {
   const runtimeRequire = eval("require") as NodeRequire;
@@ -57,8 +54,6 @@ export default async function handler(
     readQueryString(req.query.user) ??
     process.env.NEXT_PUBLIC_AXIONVERA_TEST_WALLET_ADDRESS;
 
-  const sourcePublicKey = userAddress;
-
   if (!contractId) {
     res.status(500).json({
       error: "NEXT_PUBLIC_AXIONVERA_VAULT_CONTRACT_ID is not configured",
@@ -73,20 +68,23 @@ export default async function handler(
     return;
   }
 
-  if (!sourcePublicKey) {
+  if (!isValidStellarPublicKey(userAddress)) {
     res.status(400).json({
-      error: "A user address is required as the read source account",
+      error: "Invalid Stellar public key",
     });
     return;
   }
+
+  const sourcePublicKey = userAddress;
 
   const cacheKey = `${contractId}:${network}:${sourcePublicKey}:${userAddress}`;
   const now = Date.now();
   const bypassCache = readQueryString(req.query.fresh) === "1";
 
-  if (!bypassCache && cache?.key === cacheKey && cache.expiresAt > now) {
+  const cachedValue = bypassCache ? undefined : liveStateCache.get(cacheKey, now);
+  if (cachedValue) {
     res.status(200).json({
-      ...cache.value,
+      ...cachedValue,
       cached: true,
     });
     return;
@@ -120,11 +118,7 @@ export default async function handler(
       fetchedAt: new Date().toISOString(),
     };
 
-    cache = {
-      key: cacheKey,
-      value,
-      expiresAt: now + 15_000,
-    };
+    liveStateCache.set(cacheKey, value, now);
 
     res.status(200).json(value);
   } catch (error) {

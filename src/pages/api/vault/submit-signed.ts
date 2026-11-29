@@ -1,4 +1,5 @@
 import type { NextApiRequest, NextApiResponse } from "next";
+import { clampPollOptions, isValidStellarPublicKey } from "@/utils/vaultApiHelpers";
 
 type AxionveraCoreModule = typeof import("@axionvera/core");
 
@@ -90,6 +91,14 @@ export default async function handler(
     return;
   }
 
+  if (!isValidStellarPublicKey(sourcePublicKey)) {
+    res.status(400).json({
+      ok: false,
+      error: "Invalid Stellar public key",
+    });
+    return;
+  }
+
   const contractId = process.env.NEXT_PUBLIC_AXIONVERA_VAULT_CONTRACT_ID;
   const rpcUrl =
     process.env.NEXT_PUBLIC_SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
@@ -115,10 +124,15 @@ export default async function handler(
       networkPassphrase,
     });
 
-    const result = await writer.submitSignedTransaction(signedXdr, {
-      poll: readBoolean(body, "poll") ?? true,
+    const pollOptions = clampPollOptions({
       pollIntervalMs: readPositiveInteger(body, "pollIntervalMs"),
       maxPollAttempts: readPositiveInteger(body, "maxPollAttempts"),
+    });
+
+    const result = await writer.submitSignedTransaction(signedXdr, {
+      poll: readBoolean(body, "poll") ?? true,
+      pollIntervalMs: pollOptions.pollIntervalMs,
+      maxPollAttempts: pollOptions.maxPollAttempts,
     });
 
     res.status(200).json({

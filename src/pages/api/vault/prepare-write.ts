@@ -1,4 +1,9 @@
 import type { NextApiRequest, NextApiResponse } from "next";
+import {
+  VaultApiValidationError,
+  isValidStellarPublicKey,
+  parsePositiveVaultAmount,
+} from "@/utils/vaultApiHelpers";
 
 type AxionveraCoreModule = typeof import("@axionvera/core");
 
@@ -53,16 +58,6 @@ function readAction(body: Record<string, unknown>): PrepareWriteAction | undefin
   return undefined;
 }
 
-function readAmount(body: Record<string, unknown>): string | number {
-  const amount = body.amount;
-
-  if (typeof amount !== "string" && typeof amount !== "number") {
-    throw new Error("amount is required and must be a string or number");
-  }
-
-  return amount;
-}
-
 function serialiseArg(value: unknown): unknown {
   return typeof value === "bigint" ? value.toString() : value;
 }
@@ -101,6 +96,46 @@ export default async function handler(
     return;
   }
 
+  if (!isValidStellarPublicKey(sourcePublicKey)) {
+    res.status(400).json({
+      ok: false,
+      error: "Invalid Stellar public key",
+    });
+    return;
+  }
+
+  const fromAddress = readString(body, "from") ?? sourcePublicKey;
+  const toAddress = readString(body, "to") ?? sourcePublicKey;
+  const claimAddress = readString(body, "address") ?? sourcePublicKey;
+
+  if (
+    !isValidStellarPublicKey(fromAddress) ||
+    !isValidStellarPublicKey(toAddress) ||
+    !isValidStellarPublicKey(claimAddress)
+  ) {
+    res.status(400).json({
+      ok: false,
+      error: "Invalid Stellar public key",
+    });
+    return;
+  }
+
+  let validatedAmount: string | number | undefined;
+  if (action === "deposit" || action === "withdraw") {
+    try {
+      validatedAmount = parsePositiveVaultAmount(body.amount);
+    } catch (error) {
+      if (error instanceof VaultApiValidationError) {
+        res.status(400).json({
+          ok: false,
+          error: error.message,
+        });
+        return;
+      }
+      throw error;
+    }
+  }
+
   const contractId = process.env.NEXT_PUBLIC_AXIONVERA_VAULT_CONTRACT_ID;
   const rpcUrl = process.env.NEXT_PUBLIC_SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
   const networkPassphrase =
@@ -128,16 +163,16 @@ export default async function handler(
     const prepared =
       action === "deposit"
         ? await writer.prepareDeposit({
-            from: readString(body, "from") ?? sourcePublicKey,
-            amount: readAmount(body),
+            from: fromAddress,
+            amount: validatedAmount as string | number,
           })
         : action === "withdraw"
           ? await writer.prepareWithdraw({
-              to: readString(body, "to") ?? sourcePublicKey,
-              amount: readAmount(body),
+              to: toAddress,
+              amount: validatedAmount as string | number,
             })
           : await writer.prepareClaimRewards({
-              address: readString(body, "address") ?? sourcePublicKey,
+              address: claimAddress,
             });
 
     res.status(200).json({

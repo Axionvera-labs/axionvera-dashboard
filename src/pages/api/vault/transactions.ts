@@ -1,6 +1,7 @@
 import type { NextApiRequest, NextApiResponse } from "next";
 import { xdr, scValToNative } from "@stellar/stellar-sdk";
 import { Server } from "@stellar/stellar-sdk/rpc";
+import { BoundedTtlCache, isValidStellarPublicKey } from "@/utils/vaultApiHelpers";
 
 type VaultTx = {
   id: string;
@@ -24,10 +25,14 @@ const HISTORY_WINDOW = 120_000;
 const EVENT_PAGE_LIMIT = 1000;
 const MAX_EVENT_PAGES = 20;
 
+export const transactionsCache = new BoundedTtlCache<VaultTx[]>(10_000, 50);
+
 function queryString(
   value: string | string[] | undefined,
 ): string | undefined {
-  return Array.isArray(value) ? value[0] : value;
+  const raw = Array.isArray(value) ? value[0] : value;
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 function decodeScVal(value: unknown): unknown {
@@ -93,10 +98,6 @@ function eventToVaultTx(
 
   const [eventWallet, rawAmount] = value;
 
-  console.log(
-    typeof eventWallet,
-  );
-
   if (eventWallet !== walletAddress) {
     return null;
   }
@@ -136,6 +137,13 @@ export default async function handler(
     return;
   }
 
+  if (!isValidStellarPublicKey(walletAddress)) {
+    res.status(400).json({
+      error: "Invalid Stellar public key",
+    });
+    return;
+  }
+
   const contractId =
     process.env.NEXT_PUBLIC_AXIONVERA_VAULT_CONTRACT_ID;
 
@@ -150,6 +158,17 @@ export default async function handler(
   const rpcUrl =
     process.env.NEXT_PUBLIC_SOROBAN_RPC_URL ??
     "https://soroban-testnet.stellar.org";
+  const cacheKey = `${contractId}:${rpcUrl}:${walletAddress}`;
+  const bypassCache = queryString(req.query.fresh) === "1";
+
+  const cachedTransactions = bypassCache ? undefined : transactionsCache.get(cacheKey);
+  if (cachedTransactions) {
+    res.status(200).json({
+      transactions: cachedTransactions,
+      count: cachedTransactions.length,
+    });
+    return;
+  }
 
   try {
     const server = new Server(rpcUrl);
@@ -186,7 +205,12 @@ export default async function handler(
 
       events.push(...result.events);
 
-      if (!result.cursor || result.cursor === cursor) {
+      if (
+        result.events.length === 0 ||
+        result.events.length < EVENT_PAGE_LIMIT ||
+        !result.cursor ||
+        result.cursor === cursor
+      ) {
         break;
       }
 
@@ -203,6 +227,8 @@ export default async function handler(
           new Date(b.createdAt).getTime() -
           new Date(a.createdAt).getTime(),
       );
+
+    transactionsCache.set(cacheKey, transactions);
 
     res.status(200).json({
       transactions,
