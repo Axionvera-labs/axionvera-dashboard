@@ -10,8 +10,7 @@
  * Capabilities
  * ------------
  * - publicKey       ✓
- * - signTransaction ✗  (Albedo uses an intent-based flow; raw tx signing is
- *                        handled through the Albedo popup, not the adapter)
+ * - signTransaction ✓
  * - signAuthEntry   ✗
  *
  * Because Albedo is always "available" (it's web-based), `isAvailable()`
@@ -29,6 +28,25 @@ import { WalletAdapterError, WalletMeta, WalletProvider } from "../types";
 async function loadAlbedo() {
   const mod = await import("@albedo-link/intent");
   return mod.default;
+}
+
+const PUBLIC_NETWORK_PASSPHRASE = "Public Global Stellar Network ; September 2015";
+
+function resolveAlbedoNetwork(networkPassphrase: string): "public" | "testnet" {
+  return networkPassphrase === PUBLIC_NETWORK_PASSPHRASE ? "public" : "testnet";
+}
+
+function isAlbedoUserRejection(cause: unknown): boolean {
+  if (!cause || typeof cause !== "object") {
+    return typeof cause === "string" && /reject|cancel|denied|closed/i.test(cause);
+  }
+
+  const record = cause as { code?: unknown; message?: unknown };
+  if (record.code === -4) {
+    return true;
+  }
+
+  return typeof record.message === "string" && /reject|cancel|denied|closed/i.test(record.message);
 }
 
 // ---------------------------------------------------------------------------
@@ -54,7 +72,7 @@ const ALBEDO_META: WalletMeta = {
   </svg>`,
   capabilities: {
     publicKey: true,
-    signTransaction: false,
+    signTransaction: true,
     signAuthEntry: false,
   },
 };
@@ -122,6 +140,73 @@ export class AlbedoAdapter implements WalletProvider {
     }
 
     return { address, network: NETWORK };
+  }
+
+  async signTransaction(
+    transactionXdr: string,
+    options: {
+      networkPassphrase: string;
+      accountToSign: string;
+    },
+  ): Promise<string> {
+    if (typeof window === "undefined") {
+      throw new WalletAdapterError(
+        "NOT_AVAILABLE",
+        "Albedo transaction signing is only available in the browser.",
+      );
+    }
+
+    let albedo: Awaited<ReturnType<typeof loadAlbedo>>;
+    try {
+      albedo = await loadAlbedo();
+    } catch (cause) {
+      throw new WalletAdapterError(
+        "NOT_AVAILABLE",
+        "Failed to load the Albedo intent library.",
+        cause,
+      );
+    }
+
+    let result: { signed_envelope_xdr?: string };
+    try {
+      result = await albedo.tx({
+        xdr: transactionXdr,
+        pubkey: options.accountToSign,
+        network: resolveAlbedoNetwork(options.networkPassphrase),
+        submit: false,
+      });
+    } catch (cause) {
+      if (cause instanceof WalletAdapterError) {
+        throw cause;
+      }
+
+      if (isAlbedoUserRejection(cause)) {
+        throw new WalletAdapterError(
+          "USER_REJECTED",
+          "User rejected the Albedo signing request.",
+          cause,
+        );
+      }
+
+      throw new WalletAdapterError(
+        "UNKNOWN",
+        "Failed to sign transaction with Albedo.",
+        cause,
+      );
+    }
+
+    if (
+      typeof result?.signed_envelope_xdr !== "string" ||
+      result.signed_envelope_xdr.trim().length === 0
+    ) {
+      throw new WalletAdapterError(
+        "UNKNOWN",
+        "Albedo did not return a signed transaction.",
+        result,
+      );
+    }
+
+    return result.signed_envelope_xdr;
   }
 
   async disconnect(): Promise<void> {
