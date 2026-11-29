@@ -127,13 +127,21 @@ function DashboardContent({ isConnected, publicKey }: { isConnected: boolean; pu
   useEffect(() => {
     if (!hasMounted || !AXIONVERA_VAULT_CONTRACT_ID) return;
 
+    if (isConnected) {
+      setLiveState(null);
+      setLiveError(null);
+      return;
+    }
+
+    if (!liveUser) return;
+
     let cancelled = false;
     const controller = new AbortController();
 
     async function loadLiveState() {
       try {
         setLiveError(null);
-        const query = liveUser ? `?user=${encodeURIComponent(liveUser)}` : "";
+        const query = `?user=${encodeURIComponent(liveUser)}`;
         const response = await fetch(`/api/vault/live-state${query}`, {
           signal: controller.signal,
         });
@@ -158,22 +166,37 @@ function DashboardContent({ isConnected, publicKey }: { isConnected: boolean; pu
       cancelled = true;
       controller.abort();
     };
-  }, [hasMounted, liveUser]);
+  }, [hasMounted, isConnected, liveUser]);
 
-  const displayVaultBalance = !hasMounted || isLoading ? "Loading…" : liveState?.userBalance ?? balance;
+  const displayVaultBalance =
+    !hasMounted || isLoading
+      ? "Loading…"
+      : isConnected
+        ? balance
+        : liveState?.userBalance ?? balance;
   const displayRewards = !hasMounted || isLoading ? "Loading…" : rewards;
   const latestTransactions = useMemo(() => transactions.slice(0, 6), [transactions]);
+
+  useEffect(() => {
+    if (depositStatus === "success") {
+      setDepositAmount("");
+    }
+  }, [depositStatus, depositHash]);
+
+  useEffect(() => {
+    if (withdrawStatus === "success") {
+      setWithdrawAmount("");
+    }
+  }, [withdrawStatus, withdrawHash]);
 
   async function handleDeposit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     await deposit(depositAmount);
-    setDepositAmount("");
   }
 
   async function handleWithdraw(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     await withdraw(withdrawAmount);
-    setWithdrawAmount("");
   }
 
   return (
